@@ -187,8 +187,6 @@ def inspect_entry(stream, media_size, start, size, directory):
     valid = set()
     incomplete = False
     found = False
-    if "BOOTLOONGARCH64.EFI" not in names:
-        print("  [未找到] /EFI/BOOT/BOOTLOONGARCH64.EFI")
     for arch, (name, machine, magic) in TARGETS.items():
         if name not in names:
             continue
@@ -224,9 +222,13 @@ def inspect_volume(stream, media_size, start, size):
 
 
 
-def disk_layout(stream, size, block):
+def disk_layout(stream, size, block, verbose=True):
     """Inspect on-disk structures without changing the input."""
     import zlib
+    if not verbose:
+        print = lambda *args, **kwargs: None
+    else:
+        from builtins import print
     result = {"gpt": False, "mbr": False, "gpt_parts": [], "mbr_parts": []}
     print("\n[介质模型] BlockSize={} B, LastBlock={}".format(block, size // block - 1))
     mbr = read_at(stream, 0, 512)
@@ -301,8 +303,14 @@ def disk_layout(stream, size, block):
     return result
 
 
-def detailed_report(stream, size, entries, catalog, target):
+def detailed_report(stream, size, entries, catalog, target, verbose=True):
     """Report independent candidates, not a full EDK2 driver simulation."""
+    from builtins import print as output
+    print = output if verbose else lambda *args, **kwargs: None
+    import contextlib
+    import io
+    summary = []
+    cache = {}
     print("\n[ISO-9660] Volume descriptors at 2048-byte sectors")
     for lba in range(16, min(256, size // 2048)):
         d = read_at(stream, lba*2048, 2048)
@@ -325,32 +333,62 @@ def detailed_report(stream, size, entries, catalog, target):
         print("  El Torito #{} offset={} (0x{:X}) bytes={} LBA512={} LBA2048={}".format(
             n,start,start,length,start//512,start//2048))
     for block in (512,2048,4096):
-        layout = disk_layout(stream,size,block)
+        layout = disk_layout(stream,size,block,verbose)
         candidates = []
         for n,start,length,esp,attrs in layout["gpt_parts"]:
             if esp and not attrs & 2:
                 candidates.append(("GPT",n,start,length))
         for n,start,length,esp in layout["mbr_parts"]:
-            if esp:
+            if esp and layout["mbr"]:
                 candidates.append(("MBR",n,start,length))
         if 2048 % block == 0:
             candidates.extend(("El Torito",n,start,length) for n,start,length in optical)
         status = {}
+        detected = {}
+        unknown = set()
         for kind,n,start,length in candidates:
             print("  [{} #{}] offset={} (0x{:X}), bytes={}".format(kind,n,start,start,length))
             for other,on,os,ol in candidates:
                 if kind != other and start == os:
                     print("    Same start as {} #{}; extent {}".format(
                         other,on,"identical" if length == ol else "different"))
-            arches,partial = inspect_volume(stream,size,start,length)
+            key = (start, length)
+            if key not in cache:
+                with contextlib.redirect_stdout(io.StringIO()) if not verbose else contextlib.nullcontext():
+                    cache[key] = inspect_volume(stream,size,start,length)
+            arches,partial = cache[key]
+            detected.setdefault(kind, set()).update(arches)
+            if partial:
+                unknown.add(kind)
             passed = bool(arches) and (target == "auto" or target in arches)
             status.setdefault(kind,[]).append("PASS" if passed else "UNKNOWN" if partial else "FAIL")
         for kind in ("GPT","El Torito","MBR"):
             print("  {} EFI candidates: {}".format(kind, ", ".join(status.get(kind,[])) or "NONE"))
         order = "GPT" if layout["gpt"] else "El Torito" if optical and 2048 % block == 0 else "MBR" if layout["mbr"] else "none"
         print("  Expected first partition scheme: {} (heuristic; UDF/driver policy not simulated)".format(order))
+        summary.append((block, order, detected, unknown))
     print("  NOTE: static image analysis only; actual device capacity, GPT recovery, UDF,")
     print("        FAT driver binding and Secure Boot may change the firmware result.")
+    output("\n========== 引导兼容性结论 ==========")
+    all_arches = set().union(*(a for _,_,d,_ in summary for a in d.values()))
+    output("已验证 EFI 架构: " + (", ".join(sorted(all_arches)) or "无"))
+    if target != "auto":
+        output("目标架构: " + target)
+    for block, order, detected, unknown in summary:
+        output("\n介质: {} ({} B/块)".format({512:"普通磁盘 / U盘",2048:"光驱",4096:"4Kn 磁盘"}[block],block))
+        for kind in ("GPT","El Torito","MBR"):
+            arches = detected.get(kind,set())
+            matched = arches if target == "auto" else arches & {target}
+            state = "PASS" if matched else "UNKNOWN" if kind in unknown else "FAIL" if kind in detected else "N/A"
+            output("  {:10s}: {}{}".format(kind,state," ["+", ".join(sorted(arches))+"]" if arches else ""))
+        matched = detected.get(order,set())
+        if target != "auto":
+            matched = matched & {target}
+        output("  EDK2 预期优先路径: {} — {}".format(order,"PASS" if matched else "UNKNOWN" if order in unknown else "未验证通过"))
+    output("\n说明: PASS 仅表示静态启动结构通过，不保证实际启动；N/A 表示无可检查候选。")
+    output("分区识别成功不等于 EFI 加载成功；EDK2 不一定回退到下一分区方案。")
+    output("退出码仍按原有光盘路径判定。")
+    return summary
 
 
 def main():
@@ -370,8 +408,6 @@ def main():
     with path.open("rb") as stream:
         media_size = stream.seek(0, os.SEEK_END)
         catalog, entries, gpt_found, esps, extents, flags, warnings = read_layout(path)
-        if args.detail:
-            detailed_report(stream, media_size, entries, catalog, target)
         valid = set()
         incomplete = False
         print("介质：{}\n[光驱] El Torito → FAT ESP → EFI/BOOT 默认文件".format(path))
@@ -412,6 +448,7 @@ def main():
                 if first * 512 == lba * 2048:
                     print("  与光盘启动项 #{} 的起点相同".format(optical_number))
             inspect_volume(stream, media_size, first * 512, length * 512)
+        detailed_report(stream, media_size, entries, catalog, target, args.detail)
     if valid and (target == "auto" or target in valid):
         print("PASS  光盘默认启动结构通过；已验证架构：" + ", ".join(sorted(valid)))
         return 0
