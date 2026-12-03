@@ -33,7 +33,7 @@ class Invalid(ValueError):
 def run(args, skip_check=False):
     env = dict(os.environ, LC_ALL="C", MTOOLS_SKIP_CHECK="1" if skip_check else "0")
     return subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          encoding="utf-8", errors="replace")
+                          universal_newlines=True)
 
 
 def diagnostic(result):
@@ -140,7 +140,7 @@ def boot_directory(image):
         if "not found" in message.lower():
             raise Invalid("FAT 卷内缺少可读取的 /EFI/BOOT/ 目录或文件")
         raise OSError(message)
-    return {item.rsplit("/", 1)[-1].upper() for item in result.stdout.splitlines()}, skip
+    return {item.strip().rsplit("/", 1)[-1].upper() for item in result.stdout.splitlines()}, skip
 
 
 def check_pe(path, machine, magic):
@@ -206,6 +206,7 @@ def inspect_entry(stream, media_size, start, size, directory):
             print("  [有效] /EFI/BOOT/{}  Machine=0x{:04X}  EFI Application".format(name, machine))
     if not found:
         print("  缺少已知架构的默认 EFI 引导文件")
+        print("  /EFI/BOOT/ 实际目录项: " + (", ".join(sorted(n for n in names if n)) or "(空)"))
     return valid, incomplete
 
 
@@ -354,8 +355,11 @@ def detailed_report(stream, size, entries, catalog, target, verbose=True):
                         other,on,"identical" if length == ol else "different"))
             key = (start, length)
             if key not in cache:
-                with contextlib.redirect_stdout(io.StringIO()) if not verbose else contextlib.nullcontext():
+                if verbose:
                     cache[key] = inspect_volume(stream,size,start,length)
+                else:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        cache[key] = inspect_volume(stream,size,start,length)
             arches,partial = cache[key]
             detected.setdefault(kind, set()).update(arches)
             if partial:
