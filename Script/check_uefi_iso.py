@@ -223,6 +223,136 @@ def inspect_volume(stream, media_size, start, size):
         return set(), True
 
 
+
+def disk_layout(stream, size, block):
+    """Inspect on-disk structures without changing the input."""
+    import zlib
+    result = {"gpt": False, "mbr": False, "gpt_parts": [], "mbr_parts": []}
+    print("\n[介质模型] BlockSize={} B, LastBlock={}".format(block, size // block - 1))
+    mbr = read_at(stream, 0, 512)
+    if mbr[510:512] == b"\x55\xaa":
+        for i in range(4):
+            e = mbr[446+i*16:462+i*16]
+            typ = e[4]
+            first, count = struct.unpack_from("<II", e, 8)
+            if not typ or not count:
+                continue
+            start, length = first * block, count * block
+            bounded = first > 0 and start + length <= size
+            print("  MBR #{} type=0x{:02X} LBA={} count={} offset={} bytes={} {}".format(
+                i+1, typ, first, count, start, length, "in-range" if bounded else "OUT-OF-RANGE"))
+            if typ != 0xee and bounded:
+                result["mbr_parts"].append((i+1, start, length, typ == 0xef))
+        parts = result["mbr_parts"]
+        result["mbr"] = bool(parts) and all(
+            a[1]+a[2] <= b[1] or b[1]+b[2] <= a[1]
+            for i,a in enumerate(parts) for b in parts[i+1:])
+        print("  MBR candidate: {}".format("YES" if result["mbr"] else "NO (protective/empty/overlap)"))
+    else:
+        print("  MBR signature: absent")
+    if size < block * 2:
+        return result
+    last = size // block - 1
+    for location in (1, last):
+        h = read_at(stream, location*block, block)
+        print("  GPT header LBA={} offset={}: {}".format(location, location*block,
+              "EFI PART" if h[:8] == b"EFI PART" else "absent"))
+        if h[:8] != b"EFI PART":
+            continue
+        try:
+            hlen, crc = struct.unpack_from("<II", h, 12)
+            current, alternate, first, end = struct.unpack_from("<QQQQ", h, 24)
+            table, count, stride, tcrc = struct.unpack_from("<QIII", h, 72)
+            if not (92 <= hlen <= block and current == location and
+                    alternate == (last if location == 1 else 1) and
+                    2 <= first <= end < last and count > 0 and stride >= 128 and
+                    stride % 8 == 0 and count*stride <= 64*1024*1024 and
+                    table > 0 and table*block + count*stride <= size):
+                raise Invalid("GPT header fields/range invalid")
+            header = bytearray(h[:hlen])
+            header[16:20] = bytes(4)
+            if zlib.crc32(header) != crc:
+                raise Invalid("GPT header CRC32 mismatch")
+            data = read_at(stream, table*block, count*stride)
+            if zlib.crc32(data) != tcrc:
+                raise Invalid("GPT partition array CRC32 mismatch")
+            parts = []
+            for i in range(count):
+                e = data[i*stride:(i+1)*stride]
+                if not any(e[:16]):
+                    continue
+                typ = UUID(bytes_le=e[:16])
+                a,b,attrs = struct.unpack_from("<QQQ", e, 32)
+                if not first <= a <= b <= end:
+                    raise Invalid("GPT partition out of usable range")
+                name = e[56:128].decode("utf-16-le", errors="replace").rstrip("\0")
+                print("    GPT #{} {} {} LBA={}..{} offset={} bytes={} attrs=0x{:X}".format(
+                    i+1, name, typ, a,b,a*block,(b-a+1)*block,attrs))
+                parts.append((i+1,a*block,(b-a+1)*block,typ == ESP_TYPE,attrs))
+            ordered = sorted(parts, key=lambda p:p[1])
+            if any(a[1]+a[2] > b[1] for a,b in zip(ordered, ordered[1:])):
+                raise Invalid("GPT partitions overlap")
+            if not result["gpt"]:
+                result["gpt_parts"] = parts
+            result["gpt"] = True
+            print("    GPT header/array CRC32: PASS")
+        except Invalid as exc:
+            print("    GPT: FAIL", exc)
+    return result
+
+
+def detailed_report(stream, size, entries, catalog, target):
+    """Report independent candidates, not a full EDK2 driver simulation."""
+    print("\n[ISO-9660] Volume descriptors at 2048-byte sectors")
+    for lba in range(16, min(256, size // 2048)):
+        d = read_at(stream, lba*2048, 2048)
+        if d[1:6] != b"CD001":
+            break
+        print("  VD LBA={} offset={} type={}{}".format(lba,lba*2048,d[0],
+              " El Torito" if d[0] == 0 and d[7:39].rstrip(b"\0 ") == b"EL TORITO SPECIFICATION" else ""))
+        if d[0] == 255:
+            break
+    optical = []
+    if entries:
+        try:
+            verify_catalog(stream, catalog)
+        except Invalid as exc:
+            print("  El Torito invalid:", exc)
+        else:
+            optical = [(n,lba*2048,size-lba*2048 if c in (0,1) else c*512)
+                       for n,lba,c in entries]
+    for n,start,length in optical:
+        print("  El Torito #{} offset={} (0x{:X}) bytes={} LBA512={} LBA2048={}".format(
+            n,start,start,length,start//512,start//2048))
+    for block in (512,2048,4096):
+        layout = disk_layout(stream,size,block)
+        candidates = []
+        for n,start,length,esp,attrs in layout["gpt_parts"]:
+            if esp and not attrs & 2:
+                candidates.append(("GPT",n,start,length))
+        for n,start,length,esp in layout["mbr_parts"]:
+            if esp:
+                candidates.append(("MBR",n,start,length))
+        if 2048 % block == 0:
+            candidates.extend(("El Torito",n,start,length) for n,start,length in optical)
+        status = {}
+        for kind,n,start,length in candidates:
+            print("  [{} #{}] offset={} (0x{:X}), bytes={}".format(kind,n,start,start,length))
+            for other,on,os,ol in candidates:
+                if kind != other and start == os:
+                    print("    Same start as {} #{}; extent {}".format(
+                        other,on,"identical" if length == ol else "different"))
+            arches,partial = inspect_volume(stream,size,start,length)
+            passed = bool(arches) and (target == "auto" or target in arches)
+            status.setdefault(kind,[]).append("PASS" if passed else "UNKNOWN" if partial else "FAIL")
+        for kind in ("GPT","El Torito","MBR"):
+            print("  {} EFI candidates: {}".format(kind, ", ".join(status.get(kind,[])) or "NONE"))
+        order = "GPT" if layout["gpt"] else "El Torito" if optical and 2048 % block == 0 else "MBR" if layout["mbr"] else "none"
+        print("  Expected first partition scheme: {} (heuristic; UDF/driver policy not simulated)".format(order))
+    print("  NOTE: static image analysis only; actual device capacity, GPT recovery, UDF,")
+    print("        FAT driver binding and Secure Boot may change the firmware result.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
         epilog="依赖：xorriso、mtools、util-linux。退出码仅反映光盘路径：0 结构通过；1 未通过；2 无法完成检查。")
@@ -230,6 +360,7 @@ def main():
     parser.add_argument("--arch", default="auto", type=str.lower,
                         choices=["auto"] + sorted(set(TARGETS) | set(ALIASES)),
                         help="目标架构，默认 auto（任一匹配的原生架构即可）")
+    parser.add_argument("--detail", action="store_true", help="解析 ISO 卷描述符、GPT/MBR 和不同逻辑块大小下的启动候选")
     args = parser.parse_args()
     target = ALIASES.get(args.arch, args.arch)
     path = args.iso.resolve()
@@ -239,6 +370,8 @@ def main():
     with path.open("rb") as stream:
         media_size = stream.seek(0, os.SEEK_END)
         catalog, entries, gpt_found, esps, extents, flags, warnings = read_layout(path)
+        if args.detail:
+            detailed_report(stream, media_size, entries, catalog, target)
         valid = set()
         incomplete = False
         print("介质：{}\n[光驱] El Torito → FAT ESP → EFI/BOOT 默认文件".format(path))
