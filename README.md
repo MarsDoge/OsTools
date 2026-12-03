@@ -1,184 +1,179 @@
+<div align="center">
+
 # OsTools
 
-OsTools 是一套专为 Loongson（龙芯）平台设计的系统工具集，通过命令行子命令，支持硬件寄存器读取、固件更新、硬件状态检测等多种操作。核心功能基于 C 语言实现，配套 Python/Shell 脚本辅助数据处理和自动化运维。
+**面向固件开发、硬件调试与系统验证的工具集**
+
+Loongson / LoongArch · UEFI · Linux · Hardware Diagnostics
+
+[![CI](https://github.com/MarsDoge/OsTools/actions/workflows/ci.yml/badge.svg)](https://github.com/MarsDoge/OsTools/actions/workflows/ci.yml)
+[![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
+
+[快速开始](#快速开始) · [命令行工具](#命令行工具) · [独立脚本](#独立脚本) · [贡献指南](CONTRIBUTING.md)
+
+</div>
+
+OsTools 提供两类工具：面向龙芯平台的 C 语言硬件调试 CLI，以及用于固件、操作系统镜像、日志分析和自动化验证的独立脚本。部分脚本（如 UEFI ISO 检查器）不依赖龙芯硬件，可用于其他架构的 Linux 环境。
 
 ## 架构总览
 
 ```mermaid
 flowchart TB
-    subgraph Tooling
-        Build["build.sh / make -C LoongArch"]
-        CLI["终端：sudo ./Binary <command>"]
-        Scripts["Script/*.py · *.sh"]
+    USER["Firmware / System Engineer"]
+    USER --> CLI["OsTools CLI"]
+    USER --> SCRIPT["Standalone Scripts"]
+    subgraph CORE["LoongArch/ · Native C Tools"]
+        direction TB
+        CLI --> DISPATCH["main.c · commands[]"]
+        DISPATCH --> FW["Firmware & Registers"]
+        DISPATCH --> BUS["Bus & Interconnect"]
+        DISPATCH --> RAS["Memory & Platform"]
+        FW --> COMMON["Common helpers · util / i2c / def"]
+        BUS --> COMMON
+        RAS --> COMMON
     end
-    Build --> Bin["OsTools Binary\nLoongArch/main.c"]
-    CLI --> Bin
-    Scripts -->|调用/解析输出| Bin
-
-    subgraph Command Layer
-        Bin --> CmdTable["commands[] 派发"]
-        CmdTable --> CmdSPI["cmd_spi"]
-        CmdTable --> CmdGPIO["cmd_gpio"]
-        CmdTable --> CmdRTC["cmd_rtc"]
-        CmdTable --> CmdECC["cmd_ecc"]
-        CmdTable --> CmdOthers["其他 cmd_xxx"]
+    subgraph AUTO["Script/ · Automation & Analysis"]
+        direction TB
+        SCRIPT --> ISO["UEFI ISO inspection"]
+        SCRIPT --> TEST["Platform tests & diagnostics"]
+        SCRIPT --> DATA["Logs / CSV / Git reports"]
     end
-
-    subgraph Driver & Helper Layer
-        CmdSPI --> I2C["i2c.c / SPI 控制器"]
-        CmdGPIO --> UTIL["util.c / MMIO 辅助"]
-        CmdRTC --> FILE["file.c /proc & sysfs"]
-        CmdECC --> PARSER["parser.c / ecc_helper"]
-        CmdOthers --> Shared["公共头文件 def.h\n寄存器/宏定义"]
-    end
-
-    subgraph Hardware & Data
-        I2C --> HW["Loongson 硬件\nSPI · GPIO · RTC · 传感器"]
-        UTIL --> HW
-        FILE --> OS["Linux 内核接口\n/proc · sysfs"]
-        PARSER --> Logs["固件/日志/CSV"]
-        Logs --> Scripts
-    end
+    COMMON --> HW["Loongson Hardware"]
+    COMMON --> OS["Linux Interfaces"]
+    TEST -. "where applicable" .-> CLI
+    ISO --> IMG["ISO / GPT / MBR / El Torito"]
+    DATA --> OUT["Reports & Results"]
+    TEST --> OUT
+    classDef entry fill:#334155,stroke:#64748b,color:#fff
+    classDef native fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef scripts fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    classDef resource fill:#f1f5f9,stroke:#94a3b8,color:#1e293b
+    class USER,CLI,SCRIPT entry
+    class DISPATCH,FW,BUS,RAS,COMMON native
+    class ISO,TEST,DATA scripts
+    class HW,OS,IMG,OUT resource
 ```
 
-- **工具入口**：`build.sh`/`make` 产出二进制，终端与 `Script/` 脚本通过 `sudo ./Binary <command>` 调用统一的 `LoongArch/main.c`。
-- **命令层**：`commands[]` 里的 `cmd_spi`、`cmd_gpio`、`cmd_rtc`、`cmd_ecc` 及其他 `cmd_xxx` 组合业务逻辑与参数解析。
-- **驱动层**：`i2c.c`、`util.c`、`file.c`、`parser.c` 等抽象底层寄存器、I²C、/proc、日志解析，并共享 `def.h` 常量。
-- **数据闭环**：驱动层把硬件与 OS 数据送回，脚本继续消费日志/CSV，形成由命令行触发、脚本分析的闭环。
+原生工具通过统一命令入口访问平台硬件和 Linux 接口；独立脚本可直接处理镜像、日志和测试任务，不要求先编译 OsTools。
 
-## 安装说明
+## 快速开始
 
-### 环境要求
+### 编译原生工具
 
-- 支持 LoongArch 架构 Linux（部分兼容 MIPS64）
-- 需预装 gcc、make
-- Python 环境（部分脚本功能可选）
-- 部分命令需 root 权限
-- 部分直接访问物理地址 / MMIO / SPI 控制器寄存器的命令，可能还需要在内核启动参数中启用 `iomem=relaxed`；否则 `/dev/mem` 访问或内存映射可能被内核拒绝
-
-### 依赖
-
-- 编译依赖：GNU Make、GCC、git（可选）、glibc-static（可选）
-- 脚本依赖（可选）：numpy、pandas、matplotlib、requests、beautifulsoup4
-
-### 编译与安装
+推荐在 LoongArch Linux 下使用 GCC、GNU Make 和 Git。Makefile 也包含 MIPS64 平台宏，但具体命令的兼容性取决于硬件。
 
 ```bash
 git clone https://github.com/MarsDoge/OsTools.git
 cd OsTools
 ./build.sh
-# 或手动 make -C LoongArch
-sudo cp OsTools /usr/local/bin/   # 可选，加入 PATH
+./OsTools --version
+./OsTools --help
 ```
 
-## 使用说明
+也可以使用 `make -C LoongArch`，生成 `LoongArch/OsTools`。Makefile 在工具链支持时使用静态链接。
 
-OsTools 使用“主命令 + 子命令”的方式工作。直接运行 OsTools 将列出可用的子命令名称及简要说明。例如：
+可选安装到 PATH：
 
 ```bash
-OsTools <command> [<args>]
-
-All commands:
-    conf       Config registers
-    gpio       GPIO control
-    rtc        Read or write RTC
-    acpi       Read ACPI or Reboot
-    spi        Read or write SPI flash
-    pci        Scan PCI Bus
-    ht         Read HT link registers
-    mps        Read or write MPS (power regulator)
-    spd        Read SPD (RAM info)
-    fastboot   Read or set fastboot mode
-    lcl        Check LCL (local cache/link)
-    ecc        Check ECC (memory errors)
-    avs        Adjust AVS (voltage)
-    temp       Read temperature sensor
-
--h, --help        show this help message and exit  
--v, --version     show version
+sudo install -m 0755 OsTools /usr/local/bin/OsTools
 ```
 
-可以通过 `OsTools <命令> -h` 查看某个子命令的详细选项说明。例如，使用 spi 子命令的帮助：
+> [!WARNING]
+> SPI 写入、寄存器写入、GPIO、调压等操作可能影响硬件状态或导致系统无法启动。请先确认平台、寄存器地址及固件镜像，并做好备份。部分操作需要 root 权限；如果内核限制 `/dev/mem` 访问，特定平台可能需要 `iomem=relaxed`，仅在受控调试环境使用。
+
+## 命令行工具
+
+使用 `./OsTools <command> -h` 查看参数。以下以源码中的命令注册表为准。
+
+| 类别 | 命令 | 用途 |
+| --- | --- | --- |
+| 固件与配置 | `spi`, `conf`, `fastboot` | SPI Flash、配置寄存器、快速启动模式 |
+| 总线与互联 | `pci`, `ht`, `lcl` | PCI、HT、LCL 状态检查 |
+| 内存与可靠性 | `spd`, `ecc` | SPD 信息与 ECC 错误检查 |
+| 平台控制 | `gpio`, `rtc`, `acpi` | GPIO、RTC、ACPI 与重启 |
+| 芯片与电源 | `chip`, `mps`, `avs`, `temp` | 芯片识别、电源与温度相关操作 |
+
+### 固件备份与更新
 
 ```bash
-OsTools spi -h
-Usage: OsTools spi <args>
-
-    -h, --help            show this help message and exit
-
-Options:
-    -r, --read            read LS7A SPI flash from address
-    -u, --update          update LS3A SPI flash (写入更新固件)
-    -d, --dump            dump the LS3A SPI flash (读取并保存固件)
-    -g, --gmac            update GMAC flash (更新网卡 EEPROM)
-    -t, --tcm             read LS7A TCM from address
-    -s, --smbios          update SMBIOS (写入修改系统信息)
-
-Arguments:
-    -f, --file <path>     file path to read/write (读取/写入的文件路径)
-    -a, --address <addr>  SPI controller PCI address (如 1fe001f0)
-    -i, --id <int>        MAC ID (网卡编号)
-    -m, --mac <addr>      MAC address (如 00:11:22:33:44:55)
-    -c, --count <int>     read count (读取长度)
+# 查看选项
+./OsTools spi -h
+# 备份当前固件
+sudo ./OsTools spi -d -f backup_firmware.fd
+# 确认镜像与平台匹配后才执行更新
+sudo ./OsTools spi -u -f LS3A50007A.fd
 ```
 
-如果执行 `gpio`、`spi`、`conf` 或其他直接访问物理寄存器的命令时出现 `/dev/mem` 打开失败、`mmap` 失败，或访问被拒绝等错误，请检查当前内核命令行是否允许原始 I/O 内存访问。某些平台需要额外启用 `iomem=relaxed` 才能正常使用这些命令。
+## 独立脚本
 
-### 固件更新/备份示例
+| 类别 | 工具 | 用途 |
+| --- | --- | --- |
+| UEFI / ISO | [check_uefi_iso.py](Script/check_uefi_iso.py) | ISO 引导结构、ESP 与 EFI 架构分析 |
+| PCIe | [dump_loong_pcie_ltssm.sh](Script/dump_loong_pcie_ltssm.sh), [pcie_enter_compliance.sh](Script/pcie_enter_compliance.sh) | LTSSM 状态采集与 Compliance 操作 |
+| 固件维护 | [bmc_flash_bios.sh](Script/bmc_flash_bios.sh), [smbios/](Script/smbios/) | BMC 固件更新与 SMBIOS 工具 |
+| 可靠性 | [check_ecc.sh](Script/check_ecc.sh), [check_ecc_out.sh](Script/check_ecc_out.sh), [run_and_check_ecc.sh](Script/run_and_check_ecc.sh) | ECC 检测与结果处理 |
+| 平台验证 | [s3_and_reboot_test.sh](Script/s3_and_reboot_test.sh), [cpu_load.sh](Script/cpu_load.sh) | S3、重启与 CPU 负载测试 |
+| 性能分析 | [c2c_csv.py](Script/c2c_csv.py), [parse_lcl_xxd.sh](Script/parse_lcl_xxd.sh) | 核间延迟可视化、LCL 数据处理 |
+| 开发自动化 | [git_master_to_md.py](Script/git_master_to_md.py), [FwReplyBot.py](Script/FwReplyBot.py) | Git 提交报告与固件邮件自动化 |
+| 网络辅助 | [scan_ip.sh](Script/scan_ip.sh), [ping_ip.sh](Script/ping_ip.sh) | IP 扫描及连通性检查 |
 
-- **更新主板固件**  
-  ```bash
-  sudo OsTools spi -u -f LS3A50007A.fd
-  ```
+更多工具见 [Script/](Script/)。各脚本的依赖和运行权限不同，请按需安装，执行硬件写操作前先检查脚本配置。
 
-- **备份当前固件**  
-  ```bash
-  sudo OsTools spi -d -f backup_firmware.fd
-  ```
+### UEFI ISO 引导分析
 
-## 项目结构
+`check_uefi_iso.py` 支持自动识别 EFI 架构，检查 GPT、MBR、El Torito、FAT 及 PE/COFF，并分析不同逻辑块大小下的引导候选。
+
+```bash
+# Debian / Ubuntu
+sudo apt install python3 xorriso mtools util-linux
+
+python3 Script/check_uefi_iso.py image.iso
+python3 Script/check_uefi_iso.py image.iso --detail
+python3 Script/check_uefi_iso.py image.iso --arch x64
+```
+
+```mermaid
+flowchart TB
+    A["ISO image"] --> B["512 / 2048 / 4096 B media models"]
+    B --> G["GPT"]
+    B --> E["El Torito"]
+    B --> M["MBR"]
+    G --> F["FAT boot volume"]
+    E --> F
+    M --> F
+    F --> P["EFI loader · PE/COFF"]
+    P --> R["Architecture & boot compatibility"]
+    classDef input fill:#334155,stroke:#64748b,color:#fff
+    classDef parse fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef result fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    class A,B input
+    class G,E,M,F,P parse
+    class R result
+```
+
+结果为静态结构检查，不代表真机启动成功；EDK II 路径为预期推导，不完整模拟 UDF、GPT 恢复或平台策略。退出码仍以光盘启动路径为准（0：通过，1：未通过，2：无法完成检查）。
+
+参考：[UEFI 2.11 — Media Access](https://uefi.org/specs/UEFI/2.11/13_Protocols_Media_Access.html) · [EDK II PartitionDxe](https://github.com/tianocore/edk2/tree/master/MdeModulePkg/Universal/Disk/PartitionDxe)
+
+## 仓库结构
 
 ```text
 OsTools/
-├── LoongArch/             # C源代码目录，包含主程序和各子命令模块的实现  
-│   ├── main.c             # 程序入口，解析全局命令和选项后分发子命令  
-│   ├── def.h              # 全局宏和类型定义
-│   ├── argparse.c/.h      # 命令行参数解析库
-│   ├── gpio.c             # “gpio” 子命令实现
-│   ├── rtc.c              # “rtc” 子命令实现
-│   ├── acpi.c             # “acpi”子命令实现
-│   ├── spi.c              # “spi” 子命令实现
-│   ├── i2c.c              # I2C读写底层实现
-│   ├── mps.c              # “mps” 子命令实现
-│   ├── spd.c              # “spd” 子命令实现
-│   ├── ht.c               # “ht” 子命令实现
-│   ├── pci.c              # “pci” 子命令实现
-│   ├── fastboot.c         # “fastboot” 子命令实现
-│   ├── lcl.c              # “lcl” 子命令实现
-│   ├── ecc（check_ecc.c） # “ecc” 子命令实现
-│   ├── avs.c              # “avs” 子命令实现
-│   ├── temp.c             # “temp” 子命令实现
-│   ├── util.c             # 工具函数
-│   └── ...                # 其他辅助源码文件
-├── Script/                # 脚本工具目录
-│   ├── c2c_csv.py         # 核间延迟热力图脚本
-│   ├── FwReplyBot.py      # 固件邮箱自动回复机器人
-│   ├── check_ecc.sh       # ECC 错误检测脚本
-│   ├── check_ecc_out.sh   # ECC 检测输出解析脚本
-│   └── ...                # 其他脚本
-├── build.sh               # 一键编译脚本
-├── LICENSE                # 开源许可证声明（GPL-2.0）
-└── README.md              # 项目说明文档
+├── LoongArch/          # 原生 C 工具与 Makefile
+├── Script/             # Python / Shell / UEFI 辅助脚本
+├── Binary/             # 预置二进制工具
+├── busybox/            # Git 子模块
+├── script/             # 构建辅助脚本
+├── .github/workflows/  # CI 构建
+├── build.sh            # 构建入口
+├── CONTRIBUTING.md     # 贡献及提交规范
+└── LICENSE             # GPL-2.0
 ```
 
-## 贡献与支持
+## 持续集成与贡献
 
-- 项目采用 GPLv2 协议开源
-- 欢迎提交 Issue 或 Pull Request，反馈建议和贡献代码
+[CI 工作流](.github/workflows/ci.yml) 在 master 推送及 Pull Request 时运行构建检查。通用 Linux 环境编译通过不等于龙芯硬件验证通过。
 
-## 持续集成
+欢迎通过 [Issues](https://github.com/MarsDoge/OsTools/issues) 反馈问题，或提交 Pull Request。提交格式、测试记录与硬件验证要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-- `CI` 工作流会在每次推送或拉取请求时自动运行 `./build.sh`，确保 `LoongArch` 子模块可以在通用 Linux 环境中成功编译。
-- 若需要调整构建选项，可在 `.github/workflows/ci.yml` 中更新所需的依赖或脚本。
-
----
+项目采用 [GPL-2.0](LICENSE) 许可证。
