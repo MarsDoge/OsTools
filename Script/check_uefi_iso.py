@@ -33,7 +33,7 @@ class Invalid(ValueError):
 def run(args, skip_check=False):
     env = dict(os.environ, LC_ALL="C", MTOOLS_SKIP_CHECK="1" if skip_check else "0")
     return subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          encoding="utf-8", errors="replace")
+                          universal_newlines=True)
 
 
 def diagnostic(result):
@@ -140,7 +140,7 @@ def boot_directory(image):
         if "not found" in message.lower():
             raise Invalid("FAT 卷内缺少可读取的 /EFI/BOOT/ 目录或文件")
         raise OSError(message)
-    return {item.rsplit("/", 1)[-1].upper() for item in result.stdout.splitlines()}, skip
+    return {item.strip().rsplit("/", 1)[-1].upper() for item in result.stdout.splitlines()}, skip
 
 
 def check_pe(path, machine, magic):
@@ -187,8 +187,6 @@ def inspect_entry(stream, media_size, start, size, directory):
     valid = set()
     incomplete = False
     found = False
-    if "BOOTLOONGARCH64.EFI" not in names:
-        print("  [未找到] /EFI/BOOT/BOOTLOONGARCH64.EFI")
     for arch, (name, machine, magic) in TARGETS.items():
         if name not in names:
             continue
@@ -208,6 +206,7 @@ def inspect_entry(stream, media_size, start, size, directory):
             print("  [有效] /EFI/BOOT/{}  Machine=0x{:04X}  EFI Application".format(name, machine))
     if not found:
         print("  缺少已知架构的默认 EFI 引导文件")
+        print("  /EFI/BOOT/ 实际目录项: " + (", ".join(sorted(n for n in names if n)) or "(空)"))
     return valid, incomplete
 
 
@@ -223,6 +222,179 @@ def inspect_volume(stream, media_size, start, size):
         return set(), True
 
 
+
+def disk_layout(stream, size, block, verbose=True):
+    """Inspect on-disk structures without changing the input."""
+    import zlib
+    if not verbose:
+        print = lambda *args, **kwargs: None
+    else:
+        from builtins import print
+    result = {"gpt": False, "mbr": False, "gpt_parts": [], "mbr_parts": []}
+    print("\n[介质模型] BlockSize={} B, LastBlock={}".format(block, size // block - 1))
+    mbr = read_at(stream, 0, 512)
+    if mbr[510:512] == b"\x55\xaa":
+        for i in range(4):
+            e = mbr[446+i*16:462+i*16]
+            typ = e[4]
+            first, count = struct.unpack_from("<II", e, 8)
+            if not typ or not count:
+                continue
+            start, length = first * block, count * block
+            bounded = first > 0 and start + length <= size
+            print("  MBR #{} type=0x{:02X} LBA={} count={} offset={} bytes={} {}".format(
+                i+1, typ, first, count, start, length, "in-range" if bounded else "OUT-OF-RANGE"))
+            if typ != 0xee and bounded:
+                result["mbr_parts"].append((i+1, start, length, typ == 0xef))
+        parts = result["mbr_parts"]
+        result["mbr"] = bool(parts) and all(
+            a[1]+a[2] <= b[1] or b[1]+b[2] <= a[1]
+            for i,a in enumerate(parts) for b in parts[i+1:])
+        print("  MBR candidate: {}".format("YES" if result["mbr"] else "NO (protective/empty/overlap)"))
+    else:
+        print("  MBR signature: absent")
+    if size < block * 2:
+        return result
+    last = size // block - 1
+    for location in (1, last):
+        h = read_at(stream, location*block, block)
+        print("  GPT header LBA={} offset={}: {}".format(location, location*block,
+              "EFI PART" if h[:8] == b"EFI PART" else "absent"))
+        if h[:8] != b"EFI PART":
+            continue
+        try:
+            hlen, crc = struct.unpack_from("<II", h, 12)
+            current, alternate, first, end = struct.unpack_from("<QQQQ", h, 24)
+            table, count, stride, tcrc = struct.unpack_from("<QIII", h, 72)
+            if not (92 <= hlen <= block and current == location and
+                    alternate == (last if location == 1 else 1) and
+                    2 <= first <= end < last and count > 0 and stride >= 128 and
+                    stride % 8 == 0 and count*stride <= 64*1024*1024 and
+                    table > 0 and table*block + count*stride <= size):
+                raise Invalid("GPT header fields/range invalid")
+            header = bytearray(h[:hlen])
+            header[16:20] = bytes(4)
+            if zlib.crc32(header) != crc:
+                raise Invalid("GPT header CRC32 mismatch")
+            data = read_at(stream, table*block, count*stride)
+            if zlib.crc32(data) != tcrc:
+                raise Invalid("GPT partition array CRC32 mismatch")
+            parts = []
+            for i in range(count):
+                e = data[i*stride:(i+1)*stride]
+                if not any(e[:16]):
+                    continue
+                typ = UUID(bytes_le=e[:16])
+                a,b,attrs = struct.unpack_from("<QQQ", e, 32)
+                if not first <= a <= b <= end:
+                    raise Invalid("GPT partition out of usable range")
+                name = e[56:128].decode("utf-16-le", errors="replace").rstrip("\0")
+                print("    GPT #{} {} {} LBA={}..{} offset={} bytes={} attrs=0x{:X}".format(
+                    i+1, name, typ, a,b,a*block,(b-a+1)*block,attrs))
+                parts.append((i+1,a*block,(b-a+1)*block,typ == ESP_TYPE,attrs))
+            ordered = sorted(parts, key=lambda p:p[1])
+            if any(a[1]+a[2] > b[1] for a,b in zip(ordered, ordered[1:])):
+                raise Invalid("GPT partitions overlap")
+            if not result["gpt"]:
+                result["gpt_parts"] = parts
+            result["gpt"] = True
+            print("    GPT header/array CRC32: PASS")
+        except Invalid as exc:
+            print("    GPT: FAIL", exc)
+    return result
+
+
+def detailed_report(stream, size, entries, catalog, target, verbose=True):
+    """Report independent candidates, not a full EDK2 driver simulation."""
+    from builtins import print as output
+    print = output if verbose else lambda *args, **kwargs: None
+    import contextlib
+    import io
+    summary = []
+    cache = {}
+    print("\n[ISO-9660] Volume descriptors at 2048-byte sectors")
+    for lba in range(16, min(256, size // 2048)):
+        d = read_at(stream, lba*2048, 2048)
+        if d[1:6] != b"CD001":
+            break
+        print("  VD LBA={} offset={} type={}{}".format(lba,lba*2048,d[0],
+              " El Torito" if d[0] == 0 and d[7:39].rstrip(b"\0 ") == b"EL TORITO SPECIFICATION" else ""))
+        if d[0] == 255:
+            break
+    optical = []
+    if entries:
+        try:
+            verify_catalog(stream, catalog)
+        except Invalid as exc:
+            print("  El Torito invalid:", exc)
+        else:
+            optical = [(n,lba*2048,size-lba*2048 if c in (0,1) else c*512)
+                       for n,lba,c in entries]
+    for n,start,length in optical:
+        print("  El Torito #{} offset={} (0x{:X}) bytes={} LBA512={} LBA2048={}".format(
+            n,start,start,length,start//512,start//2048))
+    for block in (512,2048,4096):
+        layout = disk_layout(stream,size,block,verbose)
+        candidates = []
+        for n,start,length,esp,attrs in layout["gpt_parts"]:
+            if esp and not attrs & 2:
+                candidates.append(("GPT",n,start,length))
+        for n,start,length,esp in layout["mbr_parts"]:
+            if esp and layout["mbr"]:
+                candidates.append(("MBR",n,start,length))
+        if 2048 % block == 0:
+            candidates.extend(("El Torito",n,start,length) for n,start,length in optical)
+        status = {}
+        detected = {}
+        unknown = set()
+        for kind,n,start,length in candidates:
+            print("  [{} #{}] offset={} (0x{:X}), bytes={}".format(kind,n,start,start,length))
+            for other,on,os,ol in candidates:
+                if kind != other and start == os:
+                    print("    Same start as {} #{}; extent {}".format(
+                        other,on,"identical" if length == ol else "different"))
+            key = (start, length)
+            if key not in cache:
+                if verbose:
+                    cache[key] = inspect_volume(stream,size,start,length)
+                else:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        cache[key] = inspect_volume(stream,size,start,length)
+            arches,partial = cache[key]
+            detected.setdefault(kind, set()).update(arches)
+            if partial:
+                unknown.add(kind)
+            passed = bool(arches) and (target == "auto" or target in arches)
+            status.setdefault(kind,[]).append("PASS" if passed else "UNKNOWN" if partial else "FAIL")
+        for kind in ("GPT","El Torito","MBR"):
+            print("  {} EFI candidates: {}".format(kind, ", ".join(status.get(kind,[])) or "NONE"))
+        order = "GPT" if layout["gpt"] else "El Torito" if optical and 2048 % block == 0 else "MBR" if layout["mbr"] else "none"
+        print("  Expected first partition scheme: {} (heuristic; UDF/driver policy not simulated)".format(order))
+        summary.append((block, order, detected, unknown))
+    print("  NOTE: static image analysis only; actual device capacity, GPT recovery, UDF,")
+    print("        FAT driver binding and Secure Boot may change the firmware result.")
+    output("\n========== 引导兼容性结论 ==========")
+    all_arches = set().union(*(a for _,_,d,_ in summary for a in d.values()))
+    output("已验证 EFI 架构: " + (", ".join(sorted(all_arches)) or "无"))
+    if target != "auto":
+        output("目标架构: " + target)
+    for block, order, detected, unknown in summary:
+        output("\n介质: {} ({} B/块)".format({512:"普通磁盘 / U盘",2048:"光驱",4096:"4Kn 磁盘"}[block],block))
+        for kind in ("GPT","El Torito","MBR"):
+            arches = detected.get(kind,set())
+            matched = arches if target == "auto" else arches & {target}
+            state = "PASS" if matched else "UNKNOWN" if kind in unknown else "FAIL" if kind in detected else "N/A"
+            output("  {:10s}: {}{}".format(kind,state," ["+", ".join(sorted(arches))+"]" if arches else ""))
+        matched = detected.get(order,set())
+        if target != "auto":
+            matched = matched & {target}
+        output("  EDK2 预期优先路径: {} — {}".format(order,"PASS" if matched else "UNKNOWN" if order in unknown else "未验证通过"))
+    output("\n说明: PASS 仅表示静态启动结构通过，不保证实际启动；N/A 表示无可检查候选。")
+    output("分区识别成功不等于 EFI 加载成功；EDK2 不一定回退到下一分区方案。")
+    output("退出码仍按原有光盘路径判定。")
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
         epilog="依赖：xorriso、mtools、util-linux。退出码仅反映光盘路径：0 结构通过；1 未通过；2 无法完成检查。")
@@ -230,6 +402,7 @@ def main():
     parser.add_argument("--arch", default="auto", type=str.lower,
                         choices=["auto"] + sorted(set(TARGETS) | set(ALIASES)),
                         help="目标架构，默认 auto（任一匹配的原生架构即可）")
+    parser.add_argument("--detail", action="store_true", help="解析 ISO 卷描述符、GPT/MBR 和不同逻辑块大小下的启动候选")
     args = parser.parse_args()
     target = ALIASES.get(args.arch, args.arch)
     path = args.iso.resolve()
@@ -279,6 +452,7 @@ def main():
                 if first * 512 == lba * 2048:
                     print("  与光盘启动项 #{} 的起点相同".format(optical_number))
             inspect_volume(stream, media_size, first * 512, length * 512)
+        detailed_report(stream, media_size, entries, catalog, target, args.detail)
     if valid and (target == "auto" or target in valid):
         print("PASS  光盘默认启动结构通过；已验证架构：" + ", ".join(sorted(valid)))
         return 0
